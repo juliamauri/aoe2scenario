@@ -1000,7 +1000,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/scenario/{id}/minimap/{layer}", get(get_minimap_layer))
         .with_state(state);
 
-    let listener = TcpListener::bind("0.0.0.0:8080").await?;
+    let port: u16 = match std::env::var("PORT") {
+        Ok(port) => port.parse()?,
+        Err(_) => 8080,
+    };
+
+    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
 
     axum::serve(listener, app).await?;
 
