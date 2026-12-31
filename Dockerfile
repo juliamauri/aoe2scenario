@@ -5,6 +5,7 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY src ./src
 COPY web ./web
+COPY migrations ./migrations
 
 RUN cargo build --locked --release
 
