@@ -50,6 +50,29 @@ struct StoredScenarioMetadata {
     original_filename: String,
 }
 
+/// Metadata of a scenario saved on disk. Older files lack the version fields.
+#[derive(Deserialize)]
+struct SavedScenarioMetadata {
+    id: uuid::Uuid,
+    original_filename: String,
+    uploaded_at: u64,
+    file_size: u64,
+    #[serde(default = "unknown_version")]
+    parser_version: String,
+    #[serde(default)]
+    scenario: SavedScenarioVersions,
+}
+
+#[derive(Default, Deserialize)]
+struct SavedScenarioVersions {
+    game_version: Option<String>,
+    scenario_version: Option<String>,
+}
+
+fn unknown_version() -> String {
+    "unknown".to_string()
+}
+
 #[derive(Serialize)]
 struct ScenarioListItem {
     id: uuid::Uuid,
@@ -821,6 +844,108 @@ async fn list_scenarios(
     Ok(Json(scenarios))
 }
 
+/// Adds scenarios that exist on disk but not in the database, such as those
+/// saved before the database existed. Entries that fail are logged and skipped.
+async fn import_saved_scenarios(
+    database: &PgPool,
+    scenario_data_dir: &std::path::Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut entries = match tokio::fs::read_dir(scenario_data_dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+
+    let mut imported = 0;
+
+    while let Some(entry) = entries.next_entry().await? {
+        let Ok(id) = uuid::Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
+            continue;
+        };
+
+        match import_saved_scenario(database, &entry.path(), id).await {
+            Ok(true) => imported += 1,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(
+                    error = %error,
+                    scenario_id = %id,
+                    "Unable to import saved scenario"
+                );
+            }
+        }
+    }
+
+    Ok(imported)
+}
+
+async fn import_saved_scenario(
+    database: &PgPool,
+    scenario_dir: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let metadata = read_saved_metadata(scenario_dir, id).await?;
+
+    let result = sqlx::query(
+        r#"
+        INSERT INTO scenarios (
+            id,
+            original_filename,
+            uploaded_at,
+            file_size,
+            parser_version,
+            game_version,
+            scenario_version
+        )
+        VALUES (
+            $1,
+            $2,
+            TIMESTAMPTZ 'epoch' + ($3::bigint * INTERVAL '1 second'),
+            $4,
+            $5,
+            $6,
+            $7
+        )
+        ON CONFLICT (id) DO NOTHING
+        "#,
+    )
+    .bind(id)
+    .bind(&metadata.original_filename)
+    .bind(i64::try_from(metadata.uploaded_at)?)
+    .bind(i64::try_from(metadata.file_size)?)
+    .bind(&metadata.parser_version)
+    .bind(
+        metadata
+            .scenario
+            .game_version
+            .unwrap_or_else(unknown_version),
+    )
+    .bind(
+        metadata
+            .scenario
+            .scenario_version
+            .unwrap_or_else(unknown_version),
+    )
+    .execute(database)
+    .await?;
+
+    Ok(result.rows_affected() == 1)
+}
+
+async fn read_saved_metadata(
+    scenario_dir: &std::path::Path,
+    id: uuid::Uuid,
+) -> Result<SavedScenarioMetadata, Box<dyn std::error::Error>> {
+    let bytes = tokio::fs::read(scenario_dir.join("metadata.json")).await?;
+    let metadata: SavedScenarioMetadata = serde_json::from_slice(&bytes)?;
+
+    if metadata.id != id {
+        return Err("metadata ID does not match directory".into());
+    }
+
+    Ok(metadata)
+}
+
 #[tokio::main]
 async fn main() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -847,6 +972,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let database = PgPool::connect(&database_url).await?;
 
     sqlx::migrate!("./migrations").run(&database).await?;
+
+    let imported =
+        import_saved_scenarios(&database, std::path::Path::new(&scenario_data_dir)).await?;
+    tracing::info!(imported, "Imported saved scenarios into the database");
 
     let state = AppState {
         parser_slots: Arc::new(Semaphore::new(1)),
